@@ -20,6 +20,7 @@ repo is in [FUTURE_WORK.md](FUTURE_WORK.md).
 
 - Talos on a `raspberrypi/linux` kernel, built with the same clang, ThinLTO and hardened config as stock Talos.
 - RP1 and BCM2712 south-bridge drivers, so the wired NIC, USB and GPIO work.
+- RP1 PWM and the thermal cooling map for the Raspberry Pi 5 and CM5 four-pin fan header.
 - 4K kernel pages.
 - NVMe and PCIe built in.
 - The Pi 5 boot chain on the EFI partition: U-Boot, `config.txt`, `bcm2712-rpi-5-b.dtb` and overlays.
