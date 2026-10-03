@@ -183,6 +183,9 @@ dockerfile_frontend_ref() {
 port_overlay_to_machinery() {
   local osrc="$CHK/sbc-raspberrypi5/installers/rpi5/src"
   say "REBASE 3, port sbc-raspberrypi5 overlay to machinery ${MACHINERY_VERSION}"
+  grep -qxF 'dtparam=cooling_fan=on' "$osrc/config.txt" \
+    || printf '\n# Enable the Raspberry Pi 5 and CM5 four-pin PWM fan header.\ndtparam=cooling_fan=on\n' >> "$osrc/config.txt"
+  grep -qxF 'dtparam=cooling_fan=on' "$osrc/config.txt" || die "failed to enable the cooling fan in config.txt"
   (cd "$osrc" && GOWORK=off GOFLAGS=-mod=mod go get "github.com/siderolabs/talos/pkg/machinery@${MACHINERY_VERSION}" && GOWORK=off go mod tidy)
   perl -i -pe 's/adapter\.Execute\(&RpiInstaller\{\}\)/adapter.Execute(context.Background(), &RpiInstaller{})/' "$osrc/main.go"
   perl -i -pe 's/func \(i \*RpiInstaller\) GetOptions\(extra/func (i *RpiInstaller) GetOptions(_ context.Context, extra/' "$osrc/main.go"

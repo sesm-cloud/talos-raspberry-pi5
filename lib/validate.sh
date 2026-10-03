@@ -53,6 +53,8 @@ check_raw_image() {
   done
   grep -q "dtoverlay=disable-wifi" /e/config.txt && grep -q "dtoverlay=disable-bt" /e/config.txt \
     && echo "  config.txt disables wifi+bt" || { echo "  FAILED config.txt overlays"; fail=1; }
+  grep -qxF "dtparam=cooling_fan=on" /e/config.txt \
+    && echo "  config.txt enables the PWM cooling fan" || { echo "  FAILED cooling fan config"; fail=1; }
   umount /e; losetup -d "$LOOP"; rm -f "$RAW"
   exit $fail
 '; then
