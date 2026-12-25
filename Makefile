@@ -8,7 +8,7 @@ help: ## Display this help.
 
 ##@ Image
 .PHONY: resolve
-resolve: ## Resolve pkgs + kernel from the pinned Talos release into .cache/build-inputs.json (network only, ~10s).
+resolve: ## Resolve pkgs, kernel and extension digests from the pinned Talos release into .cache/build-inputs.json (network only, ~10s).
 	bash lib/resolve_inputs.sh
 
 .PHONY: preflight
@@ -20,7 +20,7 @@ build: resolve ## Build the kernel, overlay, installer and raw disk image. Long:
 	bash lib/build.sh
 
 .PHONY: validate
-validate: ## Check the built image offline: partition layout, Pi 5 boot bits, kernel label, baked extensions.
+validate: ## Check the built image offline: partition layout, Pi 5 boot bits, kernel label, baked extensions and their libraries.
 	bash lib/validate.sh
 
 .PHONY: publish

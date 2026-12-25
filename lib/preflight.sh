@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # The cheap half of the build: the upstream checkouts still look the way the build expects, the files the
-# build rewrites still have their anchors, and the overlay still builds against this Talos's machinery. No
-# Docker, no kernel source, no compiler.
+# build rewrites still have their anchors, the kernel patches still apply to the files they touch, and the
+# overlay still builds against this Talos's machinery. No Docker, no kernel tarball, no compiler.
 #
 # Doubles as build.sh's library: build.sh sources this file and calls the same functions, so a check here can
 # never drift from what the build actually does. Some functions below are only used by build.sh.
 #
-# Scope is deliberate. Anything needing the kernel tree is left to the real build, because a bad bump costs
-# one red build workflow and nothing else: build.yaml gates publish and release on the build succeeding.
+# Scope is deliberate. Anything needing the whole kernel tree or the toolchain is left to the real build:
+# build.yaml gates publish and release on the build succeeding.
 set -euo pipefail
 
 [[ -n "${_PREFLIGHT_SH:-}" ]] && return 0
@@ -21,15 +21,23 @@ GMAKE=""    # set by setup_gmake
 TALOS_MK="" # set by derive_paths, after load_inputs supplies BUILD_DIR
 CHK=""
 PKGS_PATCH_SKIP=""
-SRCDIR="" # set by fetch_kernel_source
+LOCAL_PATCH_SLUGS="" # set by derive_paths, one slug per kernel/patches/*.patch
+SRCDIR=""            # set by fetch_kernel_source
 KSHA256=""
 KSHA512=""
-BAKEINS="" # set by stage_kernel_config
+BAKEINS=""  # set by stage_kernel_config
+BAKEOUTS="" # set by stage_kernel_config
 
 derive_paths() {
   TALOS_MK="${REPO_ROOT}/build/Makefile.talos"
   CHK="${BUILD_DIR}/checkouts"
   PKGS_PATCH_SKIP="$(grep -vE '^[[:space:]]*(#|$)' "${REPO_ROOT}/kernel/patch-skip.txt")"
+  LOCAL_PATCH_SLUGS="$(for f in "${REPO_ROOT}/kernel/patches"/*.patch; do
+    [ -e "$f" ] || continue
+    s="$(basename "$f" .patch)"
+    case "$s" in [0-9]*-*) s="${s#*-}" ;; esac
+    printf '%s\n' "$s"
+  done)"
 }
 
 # The upstream Makefiles need GNU make >= 4 and recurse into $(MAKE), so its dir goes first on PATH.
@@ -108,51 +116,78 @@ point_pkgs_at_rpi_kernel() {
 
 stage_kernel_config() {
   cp "${REPO_ROOT}/kernel/pi5-rpi.fragment" "$CHK/pkgs/kernel/build/pi5-rpi.fragment"
-  # Read from the fragment so the two cannot drift: every `CONFIG_X=y` line becomes an assertion inside the
-  # build container, checked after olddefconfig reconciles the merge.
-  BAKEINS="$(grep -oE '^CONFIG_[A-Z0-9_]+=y' "${REPO_ROOT}/kernel/pi5-rpi.fragment" | tr '\n' ' ')"
+  # Read from the fragment so the two cannot drift: every `CONFIG_X=y` and `=m` line becomes an assertion inside
+  # the build container, checked after olddefconfig reconciles the merge.
+  BAKEINS="$(grep -oE '^CONFIG_[A-Z0-9_]+=[ym]' "${REPO_ROOT}/kernel/pi5-rpi.fragment" | tr '\n' ' ')"
+  # Every `# CONFIG_X is not set` line becomes an assertion that .config has no `CONFIG_X=` line.
+  BAKEOUTS="$(sed -nE 's/^# (CONFIG_[A-Z0-9_]+) is not set$/\1/p' "${REPO_ROOT}/kernel/pi5-rpi.fragment" | tr '\n' ' ')"
+}
+
+# Add the rpi-tree fixes in kernel/patches to pkgs' patch dir. pkgs applies that dir in sorted order, so the 9
+# prefix puts ours after its own, behind the same dry-run gate.
+stage_local_kernel_patches() {
+  local f
+  for f in "${REPO_ROOT}/kernel/patches"/*.patch; do
+    [ -e "$f" ] || continue
+    cp "$f" "$CHK/pkgs/kernel/build/patches/9$(basename "$f")"
+  done
 }
 
 # pkgs' kernel patches target vanilla kernel.org; we build raspberrypi/linux, where some are already merged or
-# collide. Gate each on a dry-run: apply what applies, skip only what patch-skip.txt names, fail on anything
-# else, so a pkgs bump that adds a patch we cannot apply stops the build instead of dropping a fix.
+# collide. Run each through lib/patch_gate.sh, so a pkgs bump that adds a patch we cannot apply stops the build
+# instead of dropping a fix.
 gate_kernel_patches() {
-  python3 - "$CHK/pkgs/kernel/build/pkg.yaml" "$(printf '%s' "$PKGS_PATCH_SKIP" | tr '\n' ' ')" << 'PY'
+  cp "${_PREFLIGHT_DIR}/patch_gate.sh" "$CHK/pkgs/kernel/build/patch_gate.sh"
+  python3 - "$CHK/pkgs/kernel/build/pkg.yaml" "$(space_list "$PKGS_PATCH_SKIP")" "$(space_list "$LOCAL_PATCH_SLUGS")" << 'PY'
 import sys
-p,skip=sys.argv[1],sys.argv[2].strip()
+p,skip,local=sys.argv[1],sys.argv[2],sys.argv[3]
 s=open(p).read()
 anchor='''          patch -p1 < $patch || (echo "Failed to apply patch $patch" && exit 1)
           echo "Applied patch $patch"
 '''
-block=f'''          slug=$(basename $patch .patch); case "$slug" in [0-9]*-*) slug=${{slug#*-}} ;; esac
-          if patch -p1 -N --dry-run --silent < $patch >/dev/null 2>&1; then
-            patch -p1 -N < $patch
-            echo "Applied patch $slug"
-          elif echo "{skip}" | tr ' ' '\\n' | grep -qxF "$slug"; then
-            echo "Skipped patch $slug (kernel/patch-skip.txt)"
-          else
-            echo "FAILED: pkgs patch does not apply to raspberrypi/linux: $slug"
-            echo "  pkgs patches target kernel.org, we build the rpi fork, so collisions are expected"
-            echo "  fix already in the rpi tree -> add '$slug' to kernel/patch-skip.txt"
-            echo "  fix genuinely missing       -> rebase the patch onto the rpi tree, or skip it deliberately"
-            echo "  rejects: /src/**/*.rej"
-            exit 1
-          fi
+block=f'''          bash /pkg/patch_gate.sh "$patch" "{skip}" "{local}"
 '''
 assert anchor in s, "kernel/build/pkg.yaml patch loop not found (upstream changed?)"
 open(p,"w").write(s.replace(anchor, block, 1))
 PY
 }
 
-# Merge the fragment, reconcile with olddefconfig, then verify every bake-in before compiling, so an unmet
+space_list() { printf '%s' "$1" | tr '\n' ' ' | sed 's/ *$//'; }
+
+# Replay the build's patch loop on the only files it touches: about 20 files, under 1 MB, fetched from the rpi
+# fork at KERNEL_COMMIT. So a bump whose patches no longer apply fails on its PR, not on main after the merge.
+# A path the fork lacks is a file a patch creates.
+replay_kernel_patches() {
+  local tree="${BUILD_DIR}/patch-replay" f code p
+  rm -rf "${tree:?}"
+  mkdir -p "$tree"
+  while read -r f; do
+    mkdir -p "$tree/$(dirname "$f")"
+    code="$(curl -sSL --retry 3 -o "$tree/$f" -w '%{http_code}' \
+      "https://raw.githubusercontent.com/raspberrypi/linux/${KERNEL_COMMIT}/${f}")"
+    case "$code" in
+      200) ;;
+      404) rm -f "${tree:?}/${f:?}" ;;
+      *) die "fetching ${f} at raspberrypi/linux ${KERNEL_COMMIT:0:12} returned HTTP ${code}" ;;
+    esac
+  done < <(sed -nE 's#^(---|\+\+\+) [ab]/([^[:space:]]+).*#\2#p' "$CHK/pkgs/kernel/build/patches"/*.patch | sort -u)
+  for p in $(find "$CHK/pkgs/kernel/build/patches" -type f -name '*.patch' | LC_ALL=C sort); do
+    (cd "$tree" && bash "${_PREFLIGHT_DIR}/patch_gate.sh" "$p" "$(space_list "$PKGS_PATCH_SKIP")" \
+      "$(space_list "$LOCAL_PATCH_SLUGS")") \
+      || die "a kernel patch does not apply to raspberrypi/linux ${KERNEL_COMMIT:0:12}, see above"
+  done
+}
+
+# Merge the fragment, reconcile with olddefconfig, then verify every bake-in and bake-out before compiling, so an unmet
 # dependency fails in seconds rather than after a 40-minute build.
 inject_config_merge() {
-  python3 - "$CHK/pkgs/kernel/build/pkg.yaml" "$BAKEINS" << 'PY'
+  python3 - "$CHK/pkgs/kernel/build/pkg.yaml" "$BAKEINS" "$BAKEOUTS" << 'PY'
 import sys
-p,bakeins=sys.argv[1],sys.argv[2].split()
+p,bakeins,bakeouts=sys.argv[1],sys.argv[2].split(),sys.argv[3].split()
 s=open(p).read()
 anchor="        cp -v /pkg/config-${CARCH} .config\n        cp -v /pkg/certs/* certs/\n"
 checks=" \\\n            ".join(bakeins)
+offchecks=" \\\n            ".join(bakeouts)
 block=anchor+f'''        if [ "${{CARCH}}" = "arm64" ] && [ -f /pkg/pi5-rpi.fragment ]; then
           cat /pkg/pi5-rpi.fragment >> .config
           make ARCH="${{ARCH}}" LLVM=1 olddefconfig
@@ -160,7 +195,10 @@ block=anchor+f'''        if [ "${{CARCH}}" = "arm64" ] && [ -f /pkg/pi5-rpi.frag
             {checks} ; do
             grep -qx "$s" .config || {{ echo "BAKE-IN MISSING: $s"; exit 1; }}
           done
-          grep -qx '# CONFIG_ARM64_16K_PAGES is not set' .config || {{ echo "ERROR: 16K pages set"; exit 1; }}
+          for s in \\
+            {offchecks} ; do
+            if grep -q "^$s=" .config; then echo "BAKE-OUT SET: $s"; exit 1; fi
+          done
           echo ">> Pi 5 kernel config reconciled and bake-ins verified"
         fi
 '''
@@ -176,6 +214,14 @@ dockerfile_frontend_ref() {
   upstream="$(awk 'NR==1 && /^#[[:space:]]*syntax[[:space:]]*=/{print $NF}' "$CHK/talos/Dockerfile")"
   [ -n "$upstream" ] || die "no '# syntax =' on line 1 of the talos Dockerfile (upstream changed?)"
   printf '%s' "$upstream"
+}
+
+# A modified file makes `git describe --dirty` report `-dirty`, and that string stamps the OS version
+# (--build-arg=TAG), so nodes would report <version>-dirty and a clean talosctl would call it "older than
+# client" (semver ranks a -dirty prerelease below the clean release). assume-unchanged keeps describe clean
+# while the modified content still feeds the build. Idempotent across re-runs.
+keep_describe_clean() {
+  git -C "$CHK/talos" update-index --assume-unchanged "$1"
 }
 
 # The overlay copies u-boot, config.txt and the dtbs onto the EFI partition. It targets older machinery, and a
@@ -201,8 +247,10 @@ preflight_print_result() {
   echo "   kernel     ${KERNEL_VERSION} (${KERNEL_COMMIT:0:12}, via ${KERNEL_SOURCE})"
   echo "   overlay    ${SBCOVERLAY_VERSION:0:12} builds against machinery ${MACHINERY_VERSION}"
   echo
-  echo "   Not proven, and only a real build can: the pkgs patches still apply to the rpi fork, the config"
-  echo "   fragment survives olddefconfig, the kernel compiles, the imager produces a bootable image."
+  echo "   patches    every kernel patch applies or is skipped, on the files it touches"
+  echo
+  echo "   Not proven, and only a real build can: the config fragment survives olddefconfig, the kernel"
+  echo "   compiles, the imager produces a bootable image."
 }
 
 # ---- main, only when run directly ----
@@ -217,17 +265,19 @@ preflight_main() {
   assert_pkgs_matches_resolver
   assert_patch_skips_exist
 
-  # Deliberately no kernel tarball here. Replaying the patch series and olddefconfig on the host would need a
-  # 250 MB download and a clang that is not the one in the pkgs toolchain image, to pre-empt a failure whose
-  # entire cost is one red build workflow: build.yaml gates publish and release on the build succeeding, so a
-  # bad bump never reaches GHCR or a release. Not worth the machinery. The rewrites below still get checked,
-  # because they are pure file edits and cost nothing.
+  # Deliberately no kernel tarball here. olddefconfig on the host would need a 250 MB download and a clang that
+  # is not the one in the pkgs toolchain image. The rewrites below still get checked, because they are pure
+  # file edits and cost nothing.
   say "checking the rewrites the build makes to upstream files still have their anchors"
   stage_kernel_config
+  stage_local_kernel_patches
   gate_kernel_patches
   inject_config_merge
   echo "   kernel/build/pkg.yaml took both rewrites"
   dockerfile_frontend_ref > /dev/null && echo "   talos Dockerfile still declares a '# syntax =' frontend"
+
+  say "replaying the kernel patches on the files they touch in raspberrypi/linux ${KERNEL_COMMIT:0:12}"
+  replay_kernel_patches
 
   port_overlay_to_machinery
 

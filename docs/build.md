@@ -7,7 +7,7 @@ Procedures, prerequisites and troubleshooting are in the [build runbook](runbook
 | Target | Script | Does |
 |---|---|---|
 | `make resolve` | `lib/resolve_inputs.sh` | HTTP only. Writes `.cache/build-inputs.json` |
-| `make preflight` | `lib/preflight.sh` | the checks that need no Docker and no kernel |
+| `make preflight` | `lib/preflight.sh` | the checks that need no Docker and no kernel tarball |
 | `make build` | `lib/build.sh` | checkouts, three rebases, kernel, overlay, installer, raw image |
 | `make validate` | `lib/validate.sh` | offline checks on the built artifacts |
 | `make publish` | `lib/publish.sh` | GHCR push, SBOM, checksums, release notes |
@@ -30,8 +30,11 @@ Procedures, prerequisites and troubleshooting are in the [build runbook](runbook
 
 - `lib/preflight.sh` is also `build.sh`'s library. `build.sh` sources it, so a preflight check cannot drift
   from the build.
-- Preflight skips everything that needs the kernel tree: patch replay, `olddefconfig`, the compile, the
-  imager. Those only mean something inside the pkgs toolchain.
+- Preflight replays the kernel patches on the files they touch. It fetches those files from
+  `raw.githubusercontent.com` at the resolved fork commit: 19 files and under 1 MB for Talos 1.14.7. A
+  Talos bump whose patches no longer apply then fails on its PR, before auto-merge merges it.
+- Preflight skips everything that needs the whole kernel tree or the toolchain: `olddefconfig`, the compile,
+  the imager. Those only mean something inside the pkgs toolchain.
 - The failure they would catch costs one red `build` workflow. `build.yaml` publishes and releases only after
   a green build, so a bad bump never ships.
 - `.github/workflows/preflight.yaml` runs preflight on every PR. `ci.yaml`'s `main-is-green` job fails a PR
@@ -47,7 +50,7 @@ Procedures, prerequisites and troubleshooting are in the [build runbook](runbook
 |---|---|---|
 | `build_key` | upstream inputs only | the `.cache/<build_key>/` dir. A script edit reuses checkouts and the kernel tarball |
 | `fingerprint` | upstream inputs plus the recipe files | CI's decision to rebuild at all. See [releases.md](releases.md) |
-| `kernel_key` | pkgs commit, linux commit, fragment, `patch-skip.txt` | the kernel cache below |
+| `kernel_key` | pkgs commit, linux commit, fragment, `patch-skip.txt`, `kernel/patches` | the kernel cache below |
 
 - **Kernel cache**: a cold kernel compile takes over an hour, and CI runners are ephemeral. So after a
   compile the build pushes the kernel image to `ghcr.io/<owner>/<repo>:kernel-<kernel_key>`. A later run
@@ -79,12 +82,25 @@ anchor it edits and fails naming what upstream moved.
 
 - pkgs writes its kernel patches against vanilla kernel.org. Some are already in `raspberrypi/linux`, or
   collide with the fork's own fix for the same bug.
-- The build dry-runs each patch. It applies what applies, skips only the slugs in `kernel/patch-skip.txt`,
-  and fails on anything else. So a pkgs bump that adds a patch this build cannot apply stops the build and
-  does not drop the fix.
+- `lib/patch_gate.sh` dry-runs each patch. It applies what applies, skips only the slugs in
+  `kernel/patch-skip.txt`, and fails on anything else. So a pkgs bump that adds a patch this build cannot
+  apply stops the build and does not drop the fix.
+- The build runs the gate inside the pkgs toolchain container. Preflight runs the same script on the files
+  the patches touch, so it fails first, on the PR.
 - A slug is the patch filename without its `NNNN-` prefix, because pkgs renumbers its files. A slug that
   matches no patch fails the build before the kernel download.
 - To re-check the skip list after a pkgs bump, see the [build runbook](runbooks/build.md#re-check-the-patch-skip-list).
+
+## Local kernel patches
+
+- `kernel/patches` holds fixes for the rpi tree that neither pkgs nor `raspberrypi/linux` carries yet. See
+  [kernel.md](kernel.md).
+- The build copies each one into pkgs' patch dir with a `9` prefix, so it applies after pkgs' own patches and
+  through the same dry-run gate.
+- A local patch is never skipped. When it stops applying, the build fails and names it. Rebase it onto the new
+  kernel commit, or delete it once the rpi tree has the fix.
+- Its content is part of `kernel_key` and of the fingerprint. Adding or editing one rebuilds the kernel.
+- The release notes list each one under "Added kernel patches", linked to its file at the release tag.
 
 ## Validation
 
@@ -96,5 +112,7 @@ Offline, no hardware. The checks run in a Linux container, because macOS cannot 
   and both `.dtbo` overlays.
 - The installer UKI's `.uname` equals the kernel that was compiled.
 - The UKI's initrd holds both extensions.
+- Every library an extension binary needs is in the rootfs or in an extension. An extension tag can point at a
+  build for a newer Talos, and on a node its service then fails to start.
 
 None of this proves the Pi 5 boot chain works. Only booting a board does.

@@ -22,9 +22,12 @@ SRCSERVER_NAME="talos-srcserver" # local HTTP server for the (non-byte-stable) k
 SRCSERVER_PORT="8099"
 # renovate: datasource=docker
 SRCSERVER_IMAGE="nginx:alpine"
+# Talos ships only listed modules. rp1-adc is the fragment's `=m` driver. qed needs crc8, which is a module here
+# because the fragment turns off PCIE_QCOM, the driver that builds it in.
+PI_MODULES=(kernel/drivers/hwmon/rp1-adc.ko kernel/lib/crc/crc8.ko)
 
 # ---- state ----
-# GMAKE, TALOS_MK, CHK, PKGS_PATCH_SKIP, SRCDIR, KSHA256, KSHA512 and BAKEINS come from preflight.sh.
+# GMAKE, TALOS_MK, CHK, PKGS_PATCH_SKIP, SRCDIR, KSHA256, KSHA512, BAKEINS and BAKEOUTS come from preflight.sh.
 PKGS_TAG="" # set by resolve_kernel_image_refs
 KIMG=""
 KERNEL_CACHE_REF=""
@@ -130,7 +133,7 @@ prune_buildkit_cache_if_tight() {
 # The stock list names drivers our config does not build (bnxt_re and friends), and nvme is built in rather
 # than a module, so the initramfs step fails on the first missing .ko. Intersect it with the real module tree.
 filter_module_list() {
-  local cid mf
+  local cid mf m
   say "REBASE 2, filter modules-arm64.txt to modules the kernel actually built"
   docker pull -q "$KIMG" > /dev/null
   cid="$(docker create "$KIMG" sh)"
@@ -142,17 +145,13 @@ filter_module_list() {
   [ -n "$KVER" ] || die "no module tree in ${KIMG}; the kernel build produced no modules"
   grep "usr/lib/modules/${KVER}/" "$BUILD_DIR/kfiles.txt" | sed "s#usr/lib/modules/${KVER}/##" | grep -vE '/$' | sort -u > "$BUILD_DIR/kexist.txt"
   mf="$CHK/talos/hack/modules-arm64.txt"
+  printf '%s\n' "${PI_MODULES[@]}" >> "$mf"
   grep -Fxf "$BUILD_DIR/kexist.txt" "$mf" > "$mf.new" && mv "$mf.new" "$mf"
+  for m in "${PI_MODULES[@]}"; do
+    grep -qxF "$m" "$mf" || die "the kernel did not build ${m}, which the fragment asks for"
+  done
   keep_describe_clean hack/modules-arm64.txt
   echo "   modules list pinned to kernel ${KVER}"
-}
-
-# A modified file makes `git describe --dirty` report `-dirty`, and that string stamps the OS version
-# (--build-arg=TAG), so nodes would report <version>-dirty and a clean talosctl would call it "older than
-# client" (semver ranks a -dirty prerelease below the clean release). assume-unchanged keeps describe clean
-# while the modified content still feeds the build. Idempotent across re-runs.
-keep_describe_clean() {
-  git -C "$CHK/talos" update-index --assume-unchanged "$1"
 }
 
 # Both halves rather than a reconciled dump: the reconciled .config only exists inside a build stage that
@@ -250,6 +249,7 @@ fetch_kernel_source
 serve_kernel_source
 point_pkgs_at_rpi_kernel "$SRCSERVER_PORT"
 stage_kernel_config
+stage_local_kernel_patches
 gate_kernel_patches
 inject_config_merge
 

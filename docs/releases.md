@@ -13,8 +13,8 @@ Each build pushes three OCI tags and one GitHub release. The GitHub release uses
 | `latest` | on every release | the newest build, any version |
 
 - The same package also holds `kernel-<hash>` tags. They are the build's kernel cache, not release artifacts.
-- One Talos version can have several builds. The overlay commit and the extension digests move on their own,
-  and `raspberrypi/linux` can be rebased for the same kernel version. The revision `N` counts those.
+- One Talos version can have several builds. The overlay commit moves on its own, and `raspberrypi/linux` can
+  be rebased for the same kernel version. The revision `N` counts those.
 - Pin the rolling tag with a digest: `ghcr.io/yama6a/talos-raspberry-pi5:vX.Y.Z@sha256:...`. A rebuild then
   shows up as a digest bump and a Talos upgrade as a tag bump, which Renovate's docker datasource handles.
 - A Renovate consumer that tracks the release tag, not the image, needs `regex` versioning with a `build`
@@ -43,8 +43,8 @@ Each build pushes three OCI tags and one GitHub release. The GitHub release uses
 - Every run compares its fingerprint with `build-inputs.json` on the newest release for that Talos version.
   Equal means nothing reaching the image changed, and the run stops in under a minute.
 - The fingerprint covers the resolved upstream refs and the recipe files: `lib/build.sh`, `lib/preflight.sh`,
-  `build/Makefile.talos`, `kernel/pi5-rpi.fragment` and `kernel/patch-skip.txt`. So an edit to any of those,
-  comments included, cuts a new revision. An edit to the fragment or the skip list also misses the kernel
+  `lib/patch_gate.sh`, `build/Makefile.talos`, `kernel/pi5-rpi.fragment` and `kernel/patch-skip.txt`. So an
+  edit to any of those, comments included, cuts a new revision. An edit to the fragment or the skip list also misses the kernel
   cache and costs a full kernel compile.
 
 ## Release contents
@@ -58,6 +58,8 @@ Each build pushes three OCI tags and one GitHub release. The GitHub release uses
 | `kernel-config-arm64.base` | siderolabs/pkgs' stock arm64 kernel config |
 | `kernel-config-arm64.fragment` | the Pi 5 fragment layered over it |
 
+- The release notes list every commit since the newest earlier release, of any Talos version. A squash merge
+  keeps its PR number, so each change links to its pull request.
 - The two config halves plus `make olddefconfig` state exactly what was compiled. The reconciled `.config`
   exists only inside a build stage that ships nothing.
 - CI signs a build-provenance attestation for the image and the raw disk image. The image's attestation sits
